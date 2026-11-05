@@ -20,6 +20,7 @@ const appDataDir = process.env.APP_CONFIG_DIR || (process.platform === 'win32'
   : path.join(os.homedir(), '.config', 'MyYoutubeRecord'))
 const setupFile = path.join(appDataDir, 'setup.json')
 const logoutFile = path.join(appDataDir, 'logout.json')
+const oauthTokensFile = path.join(appDataDir, 'oauth-tokens.json')
 let invalidSavedSetup = false
 
 type SetupConfig = {
@@ -39,7 +40,7 @@ type OAuthAttempt = {
   verifier: string
   redirectUri: string
   expiresAt: number
-  purpose: 'setup' | 'reset' | 'login'
+  purpose: 'setup' | 'reset' | 'login' | 'tags' | 'subscribers'
 }
 type AccessibleChannel = { id: string; name: string; thumbnail: string | null }
 type VerifiedSetup = {
@@ -103,6 +104,12 @@ let oauthAttempt: OAuthAttempt | null = null
 let verifiedSetup: VerifiedSetup | null = null
 let verifiedPurpose: OAuthAttempt['purpose'] | null = null
 let setupError = ''
+let tagAccessToken = ''
+let tagAccessExpiresAt = 0
+let subscriberAccessToken = ''
+let subscriberAccessExpiresAt = 0
+let tagRefreshToken = ''
+let readonlyRefreshToken = ''
 let setupBusy = false
 let loggedOut = false
 let server: ReturnType<typeof app.listen> | undefined
@@ -111,6 +118,60 @@ app.use(express.json())
 
 function setupErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Setup could not be completed. Please try again.'
+}
+
+async function saveOAuthTokens(): Promise<void> {
+  await fs.mkdir(appDataDir, { recursive: true })
+  const tempFile = `${oauthTokensFile}.${randomBytes(6).toString('hex')}.tmp`
+  await fs.writeFile(tempFile, JSON.stringify({ tagRefreshToken, readonlyRefreshToken }), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+  await fs.rename(tempFile, oauthTokensFile)
+}
+
+async function clearOAuthTokens(): Promise<void> {
+  tagAccessToken = ''
+  tagAccessExpiresAt = 0
+  subscriberAccessToken = ''
+  subscriberAccessExpiresAt = 0
+  tagRefreshToken = ''
+  readonlyRefreshToken = ''
+  await fs.unlink(oauthTokensFile).catch((error) => {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error
+  })
+}
+
+async function readOAuthTokens(): Promise<void> {
+  try {
+    const saved = JSON.parse(await fs.readFile(oauthTokensFile, 'utf8')) as { tagRefreshToken?: unknown; readonlyRefreshToken?: unknown }
+    tagRefreshToken = typeof saved.tagRefreshToken === 'string' ? saved.tagRefreshToken : ''
+    readonlyRefreshToken = typeof saved.readonlyRefreshToken === 'string' ? saved.readonlyRefreshToken : ''
+  } catch (error) {
+    tagRefreshToken = ''
+    readonlyRefreshToken = ''
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') {
+      console.error('Saved Google permissions could not be read; reconnect Google when requested.')
+    }
+  }
+}
+
+async function refreshAccessToken(purpose: 'tags' | 'subscribers'): Promise<string> {
+  const refreshToken = purpose === 'tags' ? tagRefreshToken : (readonlyRefreshToken || tagRefreshToken)
+  if (!refreshToken || !oauthClientId) throw new Error('Connect Google once to grant this feature access.')
+  const response = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: oauthClientId, ...(oauthClientSecret ? { client_secret: oauthClientSecret } : {}), refresh_token: refreshToken, grant_type: 'refresh_token' }),
+  })
+  const body = await response.json() as { access_token?: string; expires_in?: number; error_description?: string }
+  if (!response.ok || !body.access_token) {
+    if (purpose === 'tags') { tagRefreshToken = ''; tagAccessToken = ''; tagAccessExpiresAt = 0 }
+    else if (!tagRefreshToken) { readonlyRefreshToken = ''; subscriberAccessToken = ''; subscriberAccessExpiresAt = 0 }
+    await saveOAuthTokens().catch(() => undefined)
+    throw new Error(body.error_description || 'Google permission expired. Connect Google again to continue.')
+  }
+  const expiry = Date.now() + Number(body.expires_in || 3600) * 1000 - 30_000
+  if (purpose === 'tags') { tagAccessToken = body.access_token; tagAccessExpiresAt = expiry }
+  else { subscriberAccessToken = body.access_token; subscriberAccessExpiresAt = expiry }
+  return body.access_token
 }
 
 function isValidState(actual: string, expected: string): boolean {
@@ -127,15 +188,18 @@ app.get('/api/setup/status', (_req, res) => {
     channelName: setupConfig?.channelName,
     verifiedEmail: setupConfig?.verifiedEmail,
     requiresPasswordForReset: Boolean(setupConfig?.passwordHash),
+    canEditTags: Boolean(tagRefreshToken),
     issue: invalidSavedSetup ? 'An existing setup.json is invalid and was preserved. Back it up before configuring this profile again.' : undefined,
   })
 })
 
 app.post('/api/setup/google/start', async (req, res) => {
-  const purpose = req.body?.purpose === 'reset' ? 'reset' : req.body?.purpose === 'login' ? 'login' : 'setup'
+  const purpose = req.body?.purpose === 'reset' ? 'reset' : req.body?.purpose === 'login' ? 'login' : req.body?.purpose === 'tags' ? 'tags' : req.body?.purpose === 'subscribers' ? 'subscribers' : 'setup'
   if (purpose === 'setup' && setupConfig?.completed) return res.status(409).json({ error: 'This user profile is already configured.' })
   if (purpose === 'reset' && !setupConfig?.completed) return res.status(409).json({ error: 'This user profile is not configured.' })
   if (purpose === 'login' && (!setupConfig?.completed || !loggedOut)) return res.status(409).json({ error: 'Log out from the dashboard before signing in again.' })
+  if (purpose === 'tags' && (!setupConfig?.completed || loggedOut)) return res.status(409).json({ error: 'Sign in to the saved channel before managing video tags.' })
+  if (purpose === 'subscribers' && (!setupConfig?.completed || loggedOut)) return res.status(409).json({ error: 'Sign in to the saved channel before viewing recent subscribers.' })
   if (invalidSavedSetup) return res.status(409).json({ error: 'An existing setup.json is invalid and was preserved. Back it up before configuring this profile again.' })
   if (!oauthClientId) return res.status(503).json({ error: 'Google OAuth is not configured. Add GOOGLE_OAUTH_CLIENT_ID for a Google Desktop OAuth client to your app .env file.' })
   try {
@@ -148,18 +212,24 @@ app.post('/api/setup/google/start', async (req, res) => {
     oauthAttempt = { state, verifier, redirectUri, expiresAt: Date.now() + 10 * 60_000, purpose }
     verifiedSetup = null
     verifiedPurpose = null
+    if (purpose === 'tags') { tagAccessToken = ''; tagAccessExpiresAt = 0 }
+    if (purpose === 'subscribers') { subscriberAccessToken = ''; subscriberAccessExpiresAt = 0 }
     setupError = ''
     const authorizationUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth')
     authorizationUrl.search = new URLSearchParams({
       client_id: oauthClientId,
       redirect_uri: redirectUri,
       response_type: 'code',
-      scope: 'openid email profile https://www.googleapis.com/auth/youtube.readonly',
+      scope: `openid email profile https://www.googleapis.com/auth/youtube.readonly${purpose === 'tags' || purpose === 'subscribers' ? ' https://www.googleapis.com/auth/youtube.force-ssl' : ''}`,
+      // Ask Google to grant the YouTube scope even when the user previously
+      // approved only the OpenID scopes for this OAuth client.
+      include_granted_scopes: 'true',
       state,
       code_challenge: challenge,
       code_challenge_method: 'S256',
-      access_type: 'online',
-      prompt: 'select_account',
+      access_type: 'offline',
+      // Re-consent is needed to repair older grants that omitted YouTube access.
+      prompt: purpose === 'tags' || purpose === 'subscribers' ? 'consent' : 'consent select_account',
     }).toString()
     res.setHeader('Cache-Control', 'no-store')
     res.json({ authorizationUrl: authorizationUrl.toString() })
@@ -223,7 +293,7 @@ app.get('/', async (req, res, next) => {
         redirect_uri: attempt.redirectUri,
       }),
     })
-    const tokenBody = await tokenResponse.json() as { access_token?: string; error_description?: string }
+    const tokenBody = await tokenResponse.json() as { access_token?: string; expires_in?: number; refresh_token?: string; error_description?: string }
     if (!tokenResponse.ok || !tokenBody.access_token) throw new Error(tokenBody.error_description || 'Google did not return an access token.')
 
     const identityResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
@@ -261,12 +331,31 @@ app.get('/', async (req, res, next) => {
       channels: accessibleChannels,
       email: identity.email,
       subject: identity.sub,
-      expiresAt: Date.now() + 10 * 60_000,
+      expiresAt: Date.now() + (attempt.purpose === 'tags' || attempt.purpose === 'subscribers' ? Number(tokenBody.expires_in || 3600) * 1000 : 10 * 60_000),
     }
     verifiedPurpose = attempt.purpose
+    if (attempt.purpose === 'tags' || attempt.purpose === 'subscribers') {
+      if (!setupConfig?.completed || identity.sub !== setupConfig.googleSubject || !accessibleChannels.some((channel) => channel.id === setupConfig!.channelId)) {
+        throw new Error('Reconnect the Google account that owns the saved channel to continue.')
+      }
+      if (attempt.purpose === 'tags') {
+        tagAccessToken = tokenBody.access_token
+        tagAccessExpiresAt = Date.now() + Number(tokenBody.expires_in || 3600) * 1000
+        if (tokenBody.refresh_token) { tagRefreshToken = tokenBody.refresh_token; readonlyRefreshToken = tokenBody.refresh_token }
+        if (!tagRefreshToken) throw new Error('Google did not provide a reusable permission. Please approve access and try again.')
+        await saveOAuthTokens()
+      } else {
+        subscriberAccessToken = tokenBody.access_token
+        subscriberAccessExpiresAt = Date.now() + Number(tokenBody.expires_in || 3600) * 1000
+        if (tokenBody.refresh_token) { tagRefreshToken = tokenBody.refresh_token; readonlyRefreshToken = tokenBody.refresh_token }
+        if (!readonlyRefreshToken && !tagRefreshToken) throw new Error('Google did not provide a reusable permission. Please approve access and try again.')
+        await saveOAuthTokens()
+      }
+    }
     setupError = ''
     // The OAuth token is intentionally kept only in this callback scope and is never persisted or sent to the renderer.
-    delete tokenBody.access_token
+    if (attempt.purpose !== 'tags' && attempt.purpose !== 'subscribers') delete tokenBody.access_token
+    delete tokenBody.refresh_token
     return finishPage('Google account verified')
   } catch (error) {
     verifiedSetup = null
@@ -318,11 +407,12 @@ app.post('/api/setup/complete', async (req, res) => {
 
 app.post('/api/setup/logout', (_req, res) => {
   if (!setupConfig?.completed) return res.status(409).json({ error: 'This user profile is not configured.' })
-  void fs.mkdir(appDataDir, { recursive: true }).then(() => fs.writeFile(logoutFile, JSON.stringify({ loggedOut: true }), { encoding: 'utf8', mode: 0o600 })).then(() => {
+  void fs.mkdir(appDataDir, { recursive: true }).then(() => fs.writeFile(logoutFile, JSON.stringify({ loggedOut: true }), { encoding: 'utf8', mode: 0o600 })).then(async () => {
     loggedOut = true
     oauthAttempt = null
     verifiedSetup = null
     verifiedPurpose = null
+    await clearOAuthTokens()
     setupError = ''
     res.setHeader('Cache-Control', 'no-store')
     res.json({ ok: true })
@@ -398,6 +488,7 @@ app.post('/api/setup/reset', async (req, res) => {
     channelId = defaultChannelId
     verifiedSetup = null
     verifiedPurpose = null
+    await clearOAuthTokens()
     oauthAttempt = null
     res.json({ ok: true })
   } catch (error) {
@@ -407,10 +498,143 @@ app.post('/api/setup/reset', async (req, res) => {
   }
 })
 
+app.get('/api/subscribers/recent', async (_req, res) => {
+  if (!setupConfig?.completed || loggedOut) return res.status(401).json({ error: 'Sign in before viewing recent subscribers.' })
+  if (!subscriberAccessToken || subscriberAccessExpiresAt <= Date.now()) {
+    try { await refreshAccessToken('subscribers') }
+    catch (error) { return res.status(403).json({ error: setupErrorMessage(error) }) }
+  }
+  try {
+    const url = new URL(`${apiBase}/subscriptions`)
+    url.search = new URLSearchParams({ part: 'snippet,subscriberSnippet', myRecentSubscribers: 'true', maxResults: '50' }).toString()
+    const response = await fetch(url, { headers: { Authorization: `Bearer ${subscriberAccessToken}` } })
+    const body = await response.json() as {
+      items?: Array<{ snippet?: { publishedAt?: string; title?: string }; subscriberSnippet?: { title?: string; channelId?: string; thumbnails?: Record<string, { url?: string }> } }>
+      error?: { message?: string }
+    }
+    if (!response.ok) return res.status(response.status).json({ error: body.error?.message || 'YouTube could not return recent subscribers.' })
+    const subscribers = (body.items || []).flatMap((item) => {
+      const subscriber = item.subscriberSnippet
+      if (!subscriber?.channelId || !subscriber.title) return []
+      return [{
+        channelId: subscriber.channelId,
+        title: subscriber.title,
+        thumbnail: subscriber.thumbnails?.high?.url || subscriber.thumbnails?.medium?.url || subscriber.thumbnails?.default?.url || null,
+        subscribedAt: item.snippet?.publishedAt || null,
+      }]
+    })
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({ subscribers, limited: true })
+  } catch (error) {
+    res.status(502).json({ error: setupErrorMessage(error) })
+  }
+})
+
+app.post('/api/videos/tags', async (req, res) => {
+  if (!setupConfig?.completed || loggedOut) return res.status(401).json({ error: 'Sign in before updating video tags.' })
+  if (!tagAccessToken || tagAccessExpiresAt <= Date.now()) {
+    try { await refreshAccessToken('tags') }
+    catch (error) { return res.status(403).json({ error: setupErrorMessage(error) }) }
+  }
+  let operations: Array<{ videoId: string; tags: string[]; mode: 'replace' | 'append' }>
+  if (req.body?.applyToAll === true) {
+    if (!Array.isArray(req.body.tags) || req.body.tags.some((tag: unknown) => typeof tag !== 'string')) {
+      return res.status(400).json({ error: 'Enter valid common tags before applying them to all videos.' })
+    }
+    const commonTags = [...new Set((req.body.tags as string[]).map((tag) => tag.trim()).filter(Boolean))]
+    const commonLength = commonTags.reduce((sum, tag) => sum + tag.length + (tag.includes(' ') ? 2 : 0), 0) + Math.max(0, commonTags.length - 1)
+    if (commonLength > 500) return res.status(400).json({ error: `Common tags exceed YouTube's 500 character limit (${commonLength}/500).` })
+    operations = []
+    try {
+      const channelUrl = new URL(`${apiBase}/channels`)
+      channelUrl.search = new URLSearchParams({ part: 'id,contentDetails', mine: 'true' }).toString()
+      const channelResponse = await fetch(channelUrl, { headers: { Authorization: `Bearer ${tagAccessToken}` } })
+      const channelBody = await channelResponse.json() as { items?: Array<{ id: string; contentDetails?: { relatedPlaylists?: { uploads?: string } } }>; error?: { message?: string } }
+      const ownedChannel = channelBody.items?.find((item) => item.id === setupConfig!.channelId)
+      const uploadsId = ownedChannel?.contentDetails?.relatedPlaylists?.uploads
+      if (!channelResponse.ok || !uploadsId) throw new Error(channelBody.error?.message || 'Could not find the channel uploads playlist.')
+      let pageToken = ''
+      do {
+        const playlistUrl = new URL(`${apiBase}/playlistItems`)
+        playlistUrl.search = new URLSearchParams({ part: 'contentDetails', playlistId: uploadsId, maxResults: '50', ...(pageToken ? { pageToken } : {}) }).toString()
+        const playlistResponse = await fetch(playlistUrl, { headers: { Authorization: `Bearer ${tagAccessToken}` } })
+        const playlistBody = await playlistResponse.json() as { items?: Array<{ contentDetails?: { videoId?: string } }>; nextPageToken?: string; error?: { message?: string } }
+        if (!playlistResponse.ok) throw new Error(playlistBody.error?.message || 'Could not list all channel videos.')
+        operations.push(...(playlistBody.items || []).flatMap((item) => item.contentDetails?.videoId ? [{ videoId: item.contentDetails.videoId, tags: commonTags, mode: 'replace' as const }] : []))
+        pageToken = playlistBody.nextPageToken || ''
+      } while (pageToken)
+      if (!operations.length) return res.status(400).json({ error: 'No videos were found in the channel uploads playlist.' })
+    } catch (error) {
+      return res.status(502).json({ error: setupErrorMessage(error) })
+    }
+  } else {
+    const requestOperations = req.body?.operations
+    if (!Array.isArray(requestOperations) || requestOperations.length === 0 || requestOperations.length > 2000) {
+      return res.status(400).json({ error: 'Choose at least one video to update.' })
+    }
+    if (requestOperations.some((operation: any) => !operation || typeof operation.videoId !== 'string'
+      || !/^[A-Za-z0-9_-]{11}$/.test(operation.videoId)
+      || !Array.isArray(operation.tags) || operation.tags.some((tag: unknown) => typeof tag !== 'string')
+      || !['replace', 'append'].includes(operation.mode))) {
+      return res.status(400).json({ error: 'The video tag update request is invalid.' })
+    }
+    operations = requestOperations
+  }
+  const uniqueOperations = [...new Map(operations.map((operation) => [operation.videoId, operation] as const)).values()]
+  let updated = 0
+  try {
+    for (let index = 0; index < uniqueOperations.length; index += 50) {
+      const batch = uniqueOperations.slice(index, index + 50)
+      const videoUrl = new URL(`${apiBase}/videos`)
+      videoUrl.search = new URLSearchParams({ part: 'snippet', id: batch.map((operation) => operation.videoId).join(',') }).toString()
+      const videoResponse = await fetch(videoUrl, { headers: { Authorization: `Bearer ${tagAccessToken}` } })
+      const videoBody = await videoResponse.json() as { items?: Array<{ id: string; snippet?: { title?: string; description?: string; categoryId?: string; defaultLanguage?: string; tags?: string[]; channelId?: string } }>; error?: { message?: string } }
+      if (!videoResponse.ok) throw new Error(videoBody.error?.message || 'YouTube could not read the selected video details.')
+      const details = new Map((videoBody.items || []).map((video) => [video.id, video]))
+      for (const operation of batch) {
+        const video = details.get(operation.videoId)
+        const snippet = video?.snippet
+        if (!video || !snippet || snippet.channelId !== setupConfig.channelId || !snippet.title || !snippet.categoryId) {
+          throw new Error(`Could not confirm video ${operation.videoId} belongs to the selected channel.`)
+        }
+        const requestedTags = operation.tags.map((tag) => tag.trim()).filter(Boolean)
+        const finalTags = operation.mode === 'append'
+          ? [...new Set([...(snippet.tags || []), ...requestedTags])]
+          : [...new Set(requestedTags)]
+        const tagLength = finalTags.reduce((sum, tag) => sum + tag.length + (tag.includes(' ') ? 2 : 0), 0) + Math.max(0, finalTags.length - 1)
+        if (tagLength > 500) throw new Error(`Tag limit exceeded for “${snippet.title}” (${tagLength}/500 characters).`)
+        const updateUrl = new URL(`${apiBase}/videos`)
+        updateUrl.search = new URLSearchParams({ part: 'snippet' }).toString()
+        const updateResponse = await fetch(updateUrl, {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${tagAccessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: video.id, snippet: {
+            title: snippet.title,
+            description: snippet.description || '',
+            categoryId: snippet.categoryId,
+            ...(snippet.defaultLanguage ? { defaultLanguage: snippet.defaultLanguage } : {}),
+            tags: finalTags,
+          } }),
+        })
+        const updateBody = await updateResponse.json() as { error?: { message?: string; errors?: Array<{ reason?: string }> } }
+        if (!updateResponse.ok) {
+          const reason = updateBody.error?.errors?.[0]?.reason
+          if (reason === 'invalidTags') throw new Error(`YouTube rejected tags for “${snippet.title}”: the tag character limit or a tag value is invalid. ${updateBody.error.message || ''}`.trim())
+          throw new Error(`Could not update “${snippet.title}”: ${updateBody.error?.message || 'YouTube rejected the update.'}`)
+        }
+        updated += 1
+      }
+    }
+    res.json({ ok: true, updated })
+  } catch (error) {
+    res.status(502).json({ error: setupErrorMessage(error), updated })
+  }
+})
+
 type ApiError = { error?: { message?: string; errors?: Array<{ reason?: string }> } }
 type ChannelResponse = { items?: Array<{ id: string; snippet: { title: string; description?: string; thumbnails?: Record<string, { url: string }> }; statistics: { subscriberCount?: string; videoCount?: string; viewCount?: string }; contentDetails: { relatedPlaylists: { uploads: string } } }> }
 type PlaylistResponse = { items?: Array<{ snippet: { title: string; publishedAt: string; thumbnails?: Record<string, { url: string }> }; contentDetails: { videoId: string } }>; nextPageToken?: string }
-type VideosResponse = { items?: Array<{ id: string; snippet: { title: string; publishedAt: string; thumbnails?: Record<string, { url: string }> }; statistics?: { viewCount?: string; likeCount?: string; commentCount?: string }; contentDetails?: { duration?: string }; status?: { privacyStatus?: 'public' | 'unlisted' | 'private' } }> }
+type VideosResponse = { items?: Array<{ id: string; snippet: { title: string; publishedAt: string; tags?: string[]; thumbnails?: Record<string, { url: string }> }; statistics?: { viewCount?: string; likeCount?: string; commentCount?: string }; contentDetails?: { duration?: string }; status?: { privacyStatus?: 'public' | 'unlisted' | 'private' } }> }
 
 async function youtube<T>(resource: string, params: Record<string, string>): Promise<T> {
   const url = new URL(`${apiBase}/${resource}`)
@@ -529,6 +753,7 @@ app.get('/api/channel', async (_req, res) => {
       return [{
         id,
         title: detail?.snippet.title || item.snippet.title,
+        tags: detail?.snippet.tags || [],
         publishedAt: detail?.snippet.publishedAt || item.snippet.publishedAt,
         views: detail?.statistics?.viewCount != null ? Number(detail.statistics.viewCount) : null,
         likes: detail?.statistics?.likeCount != null ? Number(detail.statistics.likeCount) : null,
@@ -576,6 +801,8 @@ void readSetup().then((saved) => {
   return readLogoutState()
 }).then((isLoggedOut) => {
   loggedOut = isLoggedOut
+  return isLoggedOut ? clearOAuthTokens() : readOAuthTokens()
+}).then(() => {
   server = app.listen(port, host, () => {
     const address = server?.address()
     const listeningPort = address && typeof address === 'object' ? address.port : port

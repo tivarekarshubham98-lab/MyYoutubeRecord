@@ -11,6 +11,7 @@ export interface Channel {
 export interface Video {
   id: string
   title: string
+  tags: string[]
   publishedAt: string
   views: number | null
   likes: number | null

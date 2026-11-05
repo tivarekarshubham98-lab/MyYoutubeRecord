@@ -1,4 +1,4 @@
-const { app, BrowserWindow, net, protocol, shell } = require('electron');
+const { app, BrowserWindow, net, protocol, shell, Notification } = require('electron');
 const { fork } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -15,6 +15,31 @@ const appRoot = path.resolve(__dirname, '..');
 let backendPort;
 let backendProcess;
 let shuttingDown = false;
+
+function scheduleWeeklyReminder() {
+  const markerPath = path.join(app.getPath('userData'), 'last-review-reminder.txt');
+  const check = () => {
+    const now = new Date();
+    if (now.getDay() !== 1 || now.getHours() < 9) return;
+    const day = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+    try {
+      try {
+        if (fs.readFileSync(markerPath, 'utf8').trim() === day) return;
+      } catch (error) {
+        if (!error || error.code !== 'ENOENT') throw error;
+      }
+      fs.writeFileSync(markerPath, day, 'utf8');
+    } catch (error) {
+      console.error('Could not save the weekly review reminder state:', error);
+      return;
+    }
+    if (Notification.isSupported()) {
+      new Notification({ title: 'MyYoutubeRecord', body: 'Monday reminder: review your YouTube channel data.' }).show();
+    }
+  };
+  check();
+  setInterval(check, 60_000).unref();
+}
 
 const hasSingleInstance = app.requestSingleInstanceLock();
 if (!hasSingleInstance) app.quit();
@@ -147,6 +172,7 @@ if (hasSingleInstance) {
         delete process.env.YOUTUBE_API_KEY;
         registerAppProtocol();
       }
+      scheduleWeeklyReminder();
       createWindow();
       app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow();
