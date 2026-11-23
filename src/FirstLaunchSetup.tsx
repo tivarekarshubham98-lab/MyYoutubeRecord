@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { Check, ExternalLink, ShieldCheck, Youtube } from 'lucide-react'
 import './setup.css'
 
-type Props = { onComplete: (channelName: string, verifiedEmail: string) => void; initialNotice?: string; mode?: 'setup' | 'login' }
+type Props = { onComplete: (channelName: string, verifiedEmail: string) => void; onBack?: () => void; initialNotice?: string; mode?: 'setup' | 'login' }
 type AccessibleChannel = { id: string; name: string; thumbnail: string | null }
 type VerifiedAccount = { email: string; channels: AccessibleChannel[] }
 
@@ -12,7 +12,7 @@ async function apiError(response: Response): Promise<string> {
   return result.error || 'Setup could not be completed. Please try again.'
 }
 
-export default function FirstLaunchSetup({ onComplete, initialNotice, mode = 'setup' }: Props) {
+export default function FirstLaunchSetup({ onComplete, onBack, initialNotice, mode = 'setup' }: Props) {
   const [verified, setVerified] = useState<VerifiedAccount | null>(null)
   const [selectedChannelId, setSelectedChannelId] = useState('')
   const [connecting, setConnecting] = useState(false)
@@ -90,7 +90,7 @@ export default function FirstLaunchSetup({ onComplete, initialNotice, mode = 'se
   const selectedChannel = verified?.channels.find((channel) => channel.id === selectedChannelId)
 
   return <main className="first-setup-page">
-    <div className="first-setup-brand"><span className="brand-mark"><Youtube size={17} fill="currentColor" /></span><span>MyYoutubeRecord</span></div>
+    <div className="first-setup-brand"><span className="brand-mark"><Youtube size={17} fill="currentColor" /></span><span>MyYoutubeRecord</span>{onBack && <button className="home-link" onClick={onBack}>Platforms</button>}</div>
     <section className="first-setup-card">
       <div className="setup-eyebrow">{mode === 'login' ? 'GOOGLE SIGN IN' : 'ONE-TIME SETUP'}</div>
       <h1>{verified ? 'Choose your channel' : mode === 'login' ? 'Sign in to MyYoutubeRecord' : 'Connect your Google account'}</h1>

@@ -38,9 +38,17 @@ The installer intentionally does not include `.env` or any API key. After instal
 YOUTUBE_API_KEY=your_actual_key
 GOOGLE_OAUTH_CLIENT_ID=your_desktop_client_id.apps.googleusercontent.com
 GOOGLE_OAUTH_CLIENT_SECRET=your_client_secret_if_required
+INSTAGRAM_APP_ID=your_meta_app_id
+INSTAGRAM_APP_SECRET=your_meta_app_secret
+INSTAGRAM_CONFIGURATION_ID=your_facebook_login_for_business_configuration_id
+INSTAGRAM_CALLBACK_PORT=41837
+INSTAGRAM_REDIRECT_URI=http://localhost:41837/instagram/callback
+INSTAGRAM_GRAPH_VERSION=v26.0
 ```
 
 The app reads this file when it starts. Add `GOOGLE_OAUTH_CLIENT_SECRET` only if your token exchange requires it; it is used by the backend only. Keep the API key private and restrict it to YouTube Data API v3. The installer build excludes `.env`, source files, and development dependencies.
+
+Instagram connection is optional. Set the Meta App ID, App Secret, Facebook Login for Business Configuration ID, and redirect URI above. In Meta, register `http://localhost:41837/instagram/callback` as a Valid OAuth Redirect URI and configure the login configuration to grant access to Instagram professional accounts linked to a Facebook Page. MyYoutubeRecord exchanges the returned code in the backend, discovers a linked Instagram Business account, and encrypts the token using Electron `safeStorage` backed by the operating system credential store. The Instagram screen currently confirms account connection only. Start the desktop app for development with `npm run electron:dev`; it starts the backend as an Electron child process so secure storage is available. For an installed build, put the settings in `%APPDATA%\MyYoutubeRecord\.env` and restart the app.
 
 On the first launch for a Windows profile, MyYoutubeRecord opens Google sign-in in the system browser. It lists the YouTube channels returned for the authenticated account, displays their names and thumbnails, and requires a verified Google email before setup can be saved. Choose a channel and select **Go to Dashboard** to finish setup. OAuth tokens are used only for this ownership check and are discarded. The app stores the selected channel in `%APPDATA%\MyYoutubeRecord\setup.json`; future launches open the existing dashboard without repeating Google verification. Existing profiles that already have a scrypt password hash retain it and continue using it for channel reset. New passwordless profiles verify the same Google account again before a confirmed reset.
 

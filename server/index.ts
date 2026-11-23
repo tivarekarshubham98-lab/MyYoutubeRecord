@@ -1,5 +1,5 @@
 import 'dotenv/config'
-import { createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
 import express from 'express'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -14,6 +14,12 @@ const defaultChannelId = process.env.YOUTUBE_CHANNEL_ID || ''
 const apiBase = 'https://www.googleapis.com/youtube/v3'
 const oauthClientId = process.env.GOOGLE_OAUTH_CLIENT_ID
 const oauthClientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET
+const instagramAppId = process.env.INSTAGRAM_APP_ID
+const instagramAppSecret = process.env.INSTAGRAM_APP_SECRET
+const instagramConfigurationId = process.env.INSTAGRAM_CONFIGURATION_ID
+const instagramTokenEncryptionKey = process.env.INSTAGRAM_TOKEN_ENCRYPTION_KEY
+const instagramGraphVersion = process.env.INSTAGRAM_GRAPH_VERSION || 'v26.0'
+const instagramCallbackPort = Number(process.env.INSTAGRAM_CALLBACK_PORT || 41837)
 const scrypt = promisify(scryptCallback)
 const appDataDir = process.env.APP_CONFIG_DIR || (process.platform === 'win32'
   ? path.join(process.env.APPDATA || os.homedir(), 'MyYoutubeRecord')
@@ -21,6 +27,7 @@ const appDataDir = process.env.APP_CONFIG_DIR || (process.platform === 'win32'
 const setupFile = path.join(appDataDir, 'setup.json')
 const logoutFile = path.join(appDataDir, 'logout.json')
 const oauthTokensFile = path.join(appDataDir, 'oauth-tokens.json')
+const instagramTokenFile = path.join(appDataDir, 'instagram-token.enc')
 let invalidSavedSetup = false
 
 type SetupConfig = {
@@ -113,6 +120,14 @@ let readonlyRefreshToken = ''
 let setupBusy = false
 let loggedOut = false
 let server: ReturnType<typeof app.listen> | undefined
+let instagramCallbackServer: ReturnType<typeof app.listen> | undefined
+let instagramCallbackReady = false
+let instagramOAuthState = ''
+let instagramOAuthExpiresAt = 0
+let instagramAccessToken = ''
+let instagramTokenExpiresAt = 0
+let instagramAccount: { id: string; username: string; name: string; pageName: string } | null = null
+let instagramAuthError = ''
 
 app.use(express.json())
 
@@ -153,6 +168,85 @@ async function readOAuthTokens(): Promise<void> {
   }
 }
 
+async function saveInstagramToken(): Promise<void> {
+  const key = Buffer.from(instagramTokenEncryptionKey || '', 'base64')
+  if (key.length !== 32) throw new Error('Secure Instagram token storage is unavailable. Restart the desktop app and try again.')
+  await fs.mkdir(appDataDir, { recursive: true })
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const payload = JSON.stringify({ accessToken: instagramAccessToken, expiresAt: instagramTokenExpiresAt, account: instagramAccount })
+  const ciphertext = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()])
+  const serialized = JSON.stringify({ version: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ciphertext: ciphertext.toString('base64') })
+  const temporary = `${instagramTokenFile}.${randomBytes(6).toString('hex')}.tmp`
+  await fs.writeFile(temporary, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+  await fs.rename(temporary, instagramTokenFile)
+}
+
+async function readInstagramToken(): Promise<void> {
+  try {
+    const envelope = JSON.parse(await fs.readFile(instagramTokenFile, 'utf8')) as { version?: unknown; iv?: unknown; tag?: unknown; ciphertext?: unknown }
+    const key = Buffer.from(instagramTokenEncryptionKey || '', 'base64')
+    if (envelope.version !== 1 || key.length !== 32 || typeof envelope.iv !== 'string' || typeof envelope.tag !== 'string' || typeof envelope.ciphertext !== 'string') throw new Error('Invalid encrypted token file.')
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64'))
+    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'))
+    const plaintext = Buffer.concat([decipher.update(Buffer.from(envelope.ciphertext, 'base64')), decipher.final()]).toString('utf8')
+    const saved = JSON.parse(plaintext) as { accessToken?: unknown; expiresAt?: unknown; account?: unknown }
+    instagramAccessToken = typeof saved.accessToken === 'string' ? saved.accessToken : ''
+    instagramTokenExpiresAt = typeof saved.expiresAt === 'number' ? saved.expiresAt : 0
+    instagramAccount = saved.account && typeof saved.account === 'object' ? saved.account as typeof instagramAccount : null
+  } catch (error) {
+    instagramAccessToken = ''
+    instagramTokenExpiresAt = 0
+    instagramAccount = null
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') console.error('Saved Instagram connection could not be read.')
+  }
+}
+
+function instagramGraphUrl(resource: string, params: Record<string, string> = {}): URL {
+  const url = new URL(`https://graph.instagram.com/${instagramGraphVersion}/${resource.replace(/^\//, '')}`)
+  Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, value))
+  return url
+}
+
+async function refreshInstagramToken(): Promise<string> {
+  if (!instagramAccessToken) throw new Error('Connect an Instagram professional account first.')
+  if (instagramTokenExpiresAt > Date.now() + 7 * 24 * 60 * 60 * 1000) return instagramAccessToken
+  const url = new URL('https://graph.instagram.com/refresh_access_token')
+  url.search = new URLSearchParams({ grant_type: 'ig_refresh_token', access_token: instagramAccessToken }).toString()
+  const response = await fetch(url)
+  const body = await response.json() as { access_token?: string; expires_in?: number; error?: { message?: string } }
+  if (!response.ok || !body.access_token) throw new Error(body.error?.message || 'Instagram access expired. Connect the account again.')
+  instagramAccessToken = body.access_token
+  instagramTokenExpiresAt = Date.now() + Number(body.expires_in || 0) * 1000
+  await saveInstagramToken()
+  return instagramAccessToken
+}
+
+async function instagramApi<T>(resource: string, token: string, params: Record<string, string> = {}): Promise<T> {
+  const url = instagramGraphUrl(resource, params)
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+  const body = await response.json() as T & { error?: { message?: string; type?: string } }
+  if (!response.ok) throw new Error(body.error?.message || `Instagram API request failed (${response.status}).`)
+  return body
+}
+
+function startInstagramCallbackListener(): Promise<void> {
+  if (!instagramAppId || !instagramAppSecret) return Promise.resolve()
+  return new Promise((resolve) => {
+    instagramCallbackServer = app.listen(instagramCallbackPort, '127.0.0.1')
+    instagramCallbackServer.once('listening', () => {
+      instagramCallbackReady = true
+      console.log(`Instagram OAuth callback listening on http://localhost:${instagramCallbackPort}/instagram/callback`)
+      resolve()
+    })
+    instagramCallbackServer.once('error', (error) => {
+      instagramCallbackReady = false
+      console.error(`Instagram OAuth callback could not listen on localhost:${instagramCallbackPort}:`, error)
+      resolve()
+    })
+  })
+}
+
 async function refreshAccessToken(purpose: 'tags' | 'subscribers'): Promise<string> {
   const refreshToken = purpose === 'tags' ? tagRefreshToken : (readonlyRefreshToken || tagRefreshToken)
   if (!refreshToken || !oauthClientId) throw new Error('Connect Google once to grant this feature access.')
@@ -191,6 +285,133 @@ app.get('/api/setup/status', (_req, res) => {
     canEditTags: Boolean(tagRefreshToken),
     issue: invalidSavedSetup ? 'An existing setup.json is invalid and was preserved. Back it up before configuring this profile again.' : undefined,
   })
+})
+
+app.get('/api/instagram/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  const validToken = Boolean(instagramAccessToken && (!instagramTokenExpiresAt || instagramTokenExpiresAt > Date.now()))
+  res.json({ configured: Boolean(instagramAppId && instagramAppSecret && instagramConfigurationId && process.env.INSTAGRAM_REDIRECT_URI && instagramCallbackReady && instagramTokenEncryptionKey), connected: validToken && Boolean(instagramAccount), account: validToken ? instagramAccount : null, error: instagramAuthError || undefined })
+})
+
+app.post('/api/instagram/logout', async (_req, res) => {
+  instagramAccessToken = ''
+  instagramTokenExpiresAt = 0
+  instagramAccount = null
+  instagramAuthError = ''
+  await fs.unlink(instagramTokenFile).catch((error) => {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error
+  })
+  res.json({ ok: true })
+})
+
+app.post('/api/instagram/auth/start', (_req, res) => {
+  if (!instagramAppId || !instagramAppSecret || !instagramConfigurationId || !process.env.INSTAGRAM_REDIRECT_URI) return res.status(503).json({ error: 'Add INSTAGRAM_APP_ID, INSTAGRAM_APP_SECRET, INSTAGRAM_CONFIGURATION_ID, and INSTAGRAM_REDIRECT_URI to the app .env file, then restart MyYoutubeRecord.' })
+  if (!instagramTokenEncryptionKey || Buffer.from(instagramTokenEncryptionKey, 'base64').length !== 32) return res.status(503).json({ error: 'Secure Instagram token storage is unavailable. Restart MyYoutubeRecord and try again.' })
+  if (!instagramCallbackReady) return res.status(503).json({ error: `Instagram callback is unavailable on localhost:${instagramCallbackPort}. Check that the port is free.` })
+  instagramOAuthState = randomBytes(32).toString('base64url')
+  instagramOAuthExpiresAt = Date.now() + 10 * 60_000
+  instagramAuthError = ''
+  const redirectUri = process.env.INSTAGRAM_REDIRECT_URI
+  const authorizeUrl = new URL(`https://www.facebook.com/${instagramGraphVersion}/dialog/oauth`)
+  authorizeUrl.search = new URLSearchParams({
+    client_id: instagramAppId,
+    config_id: instagramConfigurationId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    state: instagramOAuthState,
+  }).toString()
+  res.setHeader('Cache-Control', 'no-store')
+  res.json({ authorizationUrl: authorizeUrl.toString() })
+})
+
+app.get('/instagram/callback', async (req, res) => {
+  const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!)
+  const finish = (title: string, detail: string) => res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><title>Instagram connection</title></head><body style="font:16px system-ui;max-width:600px;margin:12vh auto;padding:24px;color:#252b2a"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p><p>Return to MyYoutubeRecord.</p></body></html>`)
+  const state = typeof req.query.state === 'string' ? req.query.state : ''
+  const code = typeof req.query.code === 'string' ? req.query.code : ''
+  if (!instagramOAuthState || instagramOAuthExpiresAt <= Date.now() || !isValidState(state, instagramOAuthState)) {
+    instagramAuthError = 'The login request expired or could not be verified. Please try again.'
+    return finish('Sign-in was not accepted', instagramAuthError)
+  }
+  instagramOAuthState = ''
+  instagramOAuthExpiresAt = 0
+  if (!code || typeof req.query.error === 'string') {
+    instagramAuthError = typeof req.query.error_description === 'string' ? req.query.error_description : 'Login was cancelled or permission was denied.'
+    return finish('Instagram was not connected', instagramAuthError)
+  }
+  const redirectUri = process.env.INSTAGRAM_REDIRECT_URI!
+  try {
+    const tokenUrl = new URL(`https://graph.facebook.com/${instagramGraphVersion}/oauth/access_token`)
+    tokenUrl.search = new URLSearchParams({ client_id: instagramAppId!, client_secret: instagramAppSecret!, redirect_uri: redirectUri, code }).toString()
+    const tokenResponse = await fetch(tokenUrl)
+    const tokenBody = await tokenResponse.json() as { access_token?: string; expires_in?: number; error?: { message?: string } }
+    if (!tokenResponse.ok || !tokenBody.access_token) throw new Error(tokenBody.error?.message || 'Meta did not return an access token. Check the app configuration and redirect URI.')
+    const pagesUrl = new URL(`https://graph.facebook.com/${instagramGraphVersion}/me/accounts`)
+    pagesUrl.search = new URLSearchParams({ fields: 'id,name,instagram_business_account{id,username}', limit: '100' }).toString()
+    const pagesResponse = await fetch(pagesUrl, { headers: { Authorization: `Bearer ${tokenBody.access_token}` } })
+    const pagesBody = await pagesResponse.json() as { data?: Array<{ id: string; name?: string; instagram_business_account?: { id: string; username?: string } }>; error?: { message?: string } }
+    if (!pagesResponse.ok) throw new Error(pagesBody.error?.message || 'Meta could not list the Pages and Instagram accounts shared by this login.')
+    const linkedPage = pagesBody.data?.find((page) => page.instagram_business_account)
+    const ig = linkedPage?.instagram_business_account
+    if (!linkedPage || !ig) throw new Error('No Instagram Business account was shared. Confirm the account is professional, linked to a Facebook Page, and selected in the login configuration.')
+    instagramAccessToken = tokenBody.access_token
+    instagramTokenExpiresAt = Number(tokenBody.expires_in) > 0 ? Date.now() + Number(tokenBody.expires_in) * 1000 : 0
+    instagramAccount = { id: ig.id, username: ig.username || ig.id, name: ig.username || 'Instagram Business account', pageName: linkedPage.name || 'Facebook Page' }
+    await saveInstagramToken()
+    instagramAuthError = ''
+    return finish('Instagram connected', 'Your Instagram Business account is connected to MyYoutubeRecord.')
+  } catch (error) {
+    instagramAccessToken = ''
+    instagramTokenExpiresAt = 0
+    instagramAccount = null
+    instagramAuthError = setupErrorMessage(error)
+    await fs.unlink(instagramTokenFile).catch(() => undefined)
+    return finish('Instagram connection failed', instagramAuthError)
+  }
+})
+
+app.get('/api/instagram/data', async (_req, res) => {
+  if (!instagramAppId || !instagramAppSecret) return res.status(503).json({ error: 'Configure an Instagram Meta app before connecting an account.' })
+  try {
+    const token = await refreshInstagramToken()
+    const profile = await instagramApi<{ id: string; username?: string; name?: string; profile_picture_url?: string; followers_count?: number; follows_count?: number; media_count?: number; biography?: string }>('me', token, {
+      fields: 'id,username,name,profile_picture_url,followers_count,follows_count,media_count,biography',
+    })
+    const mediaResult = await instagramApi<{ data?: Array<{ id: string; caption?: string; media_type?: string; media_url?: string; thumbnail_url?: string; permalink?: string; timestamp?: string; like_count?: number; comments_count?: number }>; paging?: { next?: string } }>('me/media', token, {
+      fields: 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count', limit: '50',
+    })
+    const media = mediaResult.data || []
+    const mediaWithViews: Array<{ id: string; caption: string; mediaType: string; thumbnail: string | null; permalink: string; publishedAt: string; views: number | null; likes: number | null; comments: number | null; tags: string[] }> = []
+    for (let index = 0; index < media.length; index += 5) {
+      const batch = await Promise.all(media.slice(index, index + 5).map(async (post) => {
+        let views: number | null = null
+        try {
+          const insights = await instagramApi<{ data?: Array<{ name: string; values?: Array<{ value?: number }> }> }>(`${post.id}/insights`, token, { metric: 'views' })
+          views = insights.data?.find((metric) => metric.name === 'views')?.values?.[0]?.value ?? null
+        } catch { /* Views are not available for every media type or account. */ }
+        const caption = post.caption || ''
+        return {
+          id: post.id, caption, mediaType: post.media_type || 'MEDIA', thumbnail: post.thumbnail_url || post.media_url || null,
+          permalink: post.permalink || `https://www.instagram.com/`, publishedAt: post.timestamp || new Date().toISOString(), views,
+          likes: post.like_count == null ? null : Number(post.like_count), comments: post.comments_count == null ? null : Number(post.comments_count),
+          tags: [...caption.matchAll(/#[\p{L}\p{N}_]+/gu)].map((match) => match[0]),
+        }
+      }))
+      mediaWithViews.push(...batch)
+    }
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({
+      account: {
+        id: profile.id, username: profile.username || 'Instagram account', name: profile.name || profile.username || 'Instagram account',
+        profilePicture: profile.profile_picture_url || null, followers: Number(profile.followers_count || 0),
+        following: Number(profile.follows_count || 0), mediaCount: Number(profile.media_count || media.length), biography: profile.biography || '',
+      },
+      media: mediaWithViews,
+      refreshedAt: new Date().toISOString(),
+    })
+  } catch (error) {
+    res.status(502).json({ error: setupErrorMessage(error) })
+  }
 })
 
 app.post('/api/setup/google/start', async (req, res) => {
@@ -803,11 +1024,23 @@ void readSetup().then((saved) => {
   loggedOut = isLoggedOut
   return isLoggedOut ? clearOAuthTokens() : readOAuthTokens()
 }).then(() => {
-  server = app.listen(port, host, () => {
-    const address = server?.address()
-    const listeningPort = address && typeof address === 'object' ? address.port : port
-    console.log(`YouTube analytics server listening on http://${host}:${listeningPort}`)
-    if (process.send) process.send({ type: 'server-ready', port: listeningPort })
+  return readInstagramToken().then(() => new Promise<void>((resolve) => {
+    server = app.listen(port, host, () => {
+      const address = server?.address()
+      const listeningPort = address && typeof address === 'object' ? address.port : port
+      console.log(`YouTube analytics server listening on http://${host}:${listeningPort}`)
+      resolve()
+    })
+  }))
+}).then(() => startInstagramCallbackListener()).then(() => {
+  const address = server?.address()
+  const listeningPort = address && typeof address === 'object' ? address.port : port
+  if (process.send) process.send({
+    type: 'server-ready',
+    port: listeningPort,
+    instagramCallbackConfigured: Boolean(instagramAppId && instagramAppSecret),
+    instagramCallbackReady,
+    instagramCallbackPort,
   })
 }).catch((error) => {
   console.error('Unable to read the saved MyYoutubeRecord setup:', error)
@@ -816,6 +1049,7 @@ void readSetup().then((saved) => {
 
 process.on('message', (message: unknown) => {
   if (message && typeof message === 'object' && 'type' in message && message.type === 'shutdown') {
+    instagramCallbackServer?.close()
     if (server) server.close(() => process.exit(0))
     else process.exit(0)
   }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Download, ExternalLink, Eye, Heart, MessageCircle, Play, RefreshCw, Search, Tags as TagsIcon, Users, Video as VideoIcon, Youtube } from 'lucide-react'
+import { Download, ExternalLink, Eye, Facebook, Heart, Home, Instagram, MessageCircle, Play, RefreshCw, Search, Tags as TagsIcon, Users, Video as VideoIcon, Youtube } from 'lucide-react'
 import FirstLaunchSetup from './FirstLaunchSetup'
 import type { DashboardData, Video } from './types'
 
@@ -11,8 +11,11 @@ const localDayKey = (value: Date) => `${value.getFullYear()}-${String(value.getM
 
 type SetupStatus = { configured: boolean; loggedOut?: boolean; channelName?: string; verifiedEmail?: string; issue?: string; requiresPasswordForReset?: boolean; canEditTags?: boolean; canViewRecentSubscribers?: boolean }
 type RecentSubscriber = { channelId: string; title: string; thumbnail: string | null; subscribedAt: string | null }
+type InstagramMedia = { id: string; caption: string; mediaType: string; thumbnail: string | null; permalink: string; publishedAt: string; views: number | null; likes: number | null; comments: number | null; tags: string[] }
+type InstagramData = { account: { id: string; username: string; name: string; profilePicture: string | null; followers: number; following: number; mediaCount: number; biography: string }; media: InstagramMedia[]; refreshedAt: string }
 
 export default function App() {
+  const [platform, setPlatform] = useState<'home' | 'youtube' | 'instagram'>('home')
   const [setup, setSetup] = useState<SetupStatus | null>(null)
   const [setupError, setSetupError] = useState('')
 
@@ -29,12 +32,175 @@ export default function App() {
 
   useEffect(() => { void loadSetup() }, [loadSetup])
 
-  if (!setup) return <main className="first-setup-page"><div className="first-setup-brand"><span className="brand-mark"><Youtube size={17} fill="currentColor" /></span><span>MyYoutubeRecord</span></div><section className="first-setup-card setup-status-card"><div className="setup-eyebrow">MY YOUTUBE RECORD</div><h1>{setupError ? 'Can’t connect yet' : 'Starting your workspace'}</h1><p className="setup-intro">{setupError || 'Checking your one-time setup status…'}</p>{setupError && <button className="setup-save-button" onClick={() => void loadSetup()}>Try again</button>}</section></main>
-  if (!setup.configured) return <FirstLaunchSetup mode={setup.loggedOut ? 'login' : 'setup'} initialNotice={setup.issue} onComplete={(channelName, verifiedEmail) => setSetup((previous) => ({ ...previous, configured: true, loggedOut: false, channelName, verifiedEmail }))} />
-  return <Dashboard requiresPasswordForReset={setup.requiresPasswordForReset !== false} hasTagPermission={Boolean(setup.canEditTags)} onLogout={() => setSetup((previous) => previous ? { ...previous, configured: false, loggedOut: true, canEditTags: false } : previous)} onReset={() => setSetup({ configured: false })} />
+  if (platform === 'home') return <PlatformHome onSelect={setPlatform} />
+  if (platform === 'instagram') return <InstagramWorkspace onHome={() => setPlatform('home')} />
+  if (!setup) return <main className="first-setup-page"><div className="first-setup-brand"><span className="brand-mark"><Youtube size={17} fill="currentColor" /></span><span>MyYoutubeRecord</span><button className="home-link" onClick={() => setPlatform('home')}><Home size={14} /> Platforms</button></div><section className="first-setup-card setup-status-card"><div className="setup-eyebrow">MY YOUTUBE RECORD</div><h1>{setupError ? 'Can’t connect yet' : 'Starting your workspace'}</h1><p className="setup-intro">{setupError || 'Checking your one-time setup status…'}</p>{setupError && <button className="setup-save-button" onClick={() => void loadSetup()}>Try again</button>}</section></main>
+  if (!setup.configured) return <FirstLaunchSetup mode={setup.loggedOut ? 'login' : 'setup'} initialNotice={setup.issue} onBack={() => setPlatform('home')} onComplete={(channelName, verifiedEmail) => setSetup((previous) => ({ ...previous, configured: true, loggedOut: false, channelName, verifiedEmail }))} />
+  return <Dashboard requiresPasswordForReset={setup.requiresPasswordForReset !== false} hasTagPermission={Boolean(setup.canEditTags)} onHome={() => setPlatform('home')} onLogout={() => setSetup((previous) => previous ? { ...previous, configured: false, loggedOut: true, canEditTags: false } : previous)} onReset={() => setSetup({ configured: false })} />
 }
 
-function Dashboard({ onReset, onLogout, requiresPasswordForReset, hasTagPermission }: { onReset: () => void; onLogout: () => void; requiresPasswordForReset: boolean; hasTagPermission: boolean }) {
+function PlatformHome({ onSelect }: { onSelect: (platform: 'home' | 'youtube' | 'instagram') => void }) {
+  return <main className="platform-home"><header className="platform-home-header"><a className="brand" href="#"><span className="brand-mark"><Youtube size={20} fill="currentColor" /></span><span>MyYoutubeRecord<span className="brand-dot">.</span></span></a><span>CREATOR ANALYTICS</span></header><section className="platform-home-content"><div className="eyebrow">YOUR SOCIAL WORKSPACE</div><h1>Choose a platform<span className="title-period">.</span></h1><p>Connect a channel to view its profile and analytics.</p><div className="platform-grid"><button className="platform-card youtube-platform" onClick={() => onSelect('youtube')}><span className="platform-icon"><Youtube size={26} fill="currentColor" /></span><strong>YouTube</strong><span>Channel analytics and video tags</span><span className="platform-open">Open dashboard <span>→</span></span></button><button className="platform-card instagram-platform" onClick={() => onSelect('instagram')}><span className="platform-icon"><Instagram size={26} /></span><strong>Instagram</strong><span>Profile, posts, followers and insights</span><span className="platform-open">Open dashboard <span>→</span></span></button><div className="platform-card facebook-platform disabled-platform"><span className="platform-icon"><Facebook size={26} fill="currentColor" /></span><strong>Facebook</strong><span>Coming later</span><span className="platform-open">Not available yet</span></div></div></section><footer className="footer"><span>MADE FOR CREATORS</span><span>YOUTUBE · INSTAGRAM · FACEBOOK</span></footer></main>
+}
+
+function InstagramWorkspace({ onHome }: { onHome: () => void }) {
+  const [configured, setConfigured] = useState(false)
+  const [connected, setConnected] = useState(false)
+  const [connectionAccount, setConnectionAccount] = useState<{ username: string; name: string; pageName: string } | null>(null)
+  const [data, setData] = useState<InstagramData | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [connecting, setConnecting] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [error, setError] = useState('')
+
+  const loadData = useCallback(async (refresh = false) => {
+    refresh ? setRefreshing(true) : setLoading(true)
+    setError('')
+    try {
+      const response = await fetch('/api/instagram/data', { cache: 'no-store' })
+      const result = await response.json() as InstagramData & { error?: string }
+      if (!response.ok) throw new Error(result.error || 'Instagram data could not be loaded.')
+      setData(result)
+      setConnected(true)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Instagram data could not be loaded.')
+    } finally { setLoading(false); setRefreshing(false) }
+  }, [])
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const response = await fetch('/api/instagram/status', { cache: 'no-store' })
+        const status = await response.json() as { configured?: boolean; connected?: boolean; account?: { username: string; name: string; pageName: string } | null; error?: string }
+        setConfigured(Boolean(status.configured))
+        setConnected(Boolean(status.connected))
+        setConnectionAccount(status.account || null)
+        if (status.error) setError(status.error)
+        setLoading(false)
+      } catch { setError('The local Instagram service is unavailable.'); setLoading(false) }
+    })()
+  }, [loadData])
+
+  const connect = async () => {
+    setConnecting(true)
+    setError('')
+    try {
+      const response = await fetch('/api/instagram/auth/start', { method: 'POST' })
+      const result = await response.json() as { authorizationUrl?: string; error?: string }
+      if (!response.ok || !result.authorizationUrl) throw new Error(result.error || 'Instagram sign-in could not be started.')
+      window.open(result.authorizationUrl, '_blank', 'noopener,noreferrer')
+      const deadline = Date.now() + 10 * 60_000
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1200))
+        const statusResponse = await fetch('/api/instagram/status', { cache: 'no-store' })
+        const status = await statusResponse.json() as { connected?: boolean; account?: { username: string; name: string; pageName: string } | null; error?: string }
+        if (status.connected) { setConnected(true); setConnectionAccount(status.account || null); return }
+        if (status.error) throw new Error(status.error)
+      }
+      throw new Error('Instagram sign-in timed out. Please try again.')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Instagram sign-in failed.')
+    } finally { setConnecting(false) }
+  }
+
+  const disconnect = async () => {
+    try { await fetch('/api/instagram/logout', { method: 'POST' }) } catch { /* The local token is still cleared on the next app start if logout reaches the server. */ }
+    setConnected(false)
+    setConnectionAccount(null)
+    setData(null)
+    setError('')
+  }
+
+  const exportExcel = async () => {
+    if (!data) return
+    setExporting(true)
+    try {
+      const { default: ExcelJS } = await import('exceljs')
+      const workbook = new ExcelJS.Workbook()
+      workbook.creator = 'Channel analytics'
+      const sheet = workbook.addWorksheet('Summary')
+      const exportedAt = new Date()
+      const exportDay = localDayKey(exportedAt)
+      const hashtags = [...new Set(data.media.flatMap((media) => media.tags))]
+      const tagLines = Array.from({ length: Math.ceil(hashtags.length / 5) }, (_, index) => hashtags.slice(index * 5, index * 5 + 5).join(', '))
+      const tagText = tagLines.join('\n').slice(0, 32_767)
+      const average = (key: 'views' | 'likes') => {
+        const available = data.media.filter((media) => media[key] !== null)
+        return available.length ? Math.round(available.reduce((sum, media) => sum + (media[key] ?? 0), 0) / available.length) : null
+      }
+      const historyKey = `instagram-export-history:${data.account.id}`
+      type Snapshot = { exportDate: string; exportDay?: string; videos: number; views: number | null; averageLikes: number | null; followers?: number | null; followerGrowth?: number | null; tags: string }
+      let history: Snapshot[] = []
+      try {
+        const saved = localStorage.getItem(historyKey)
+        if (saved) history = JSON.parse(saved) as Snapshot[]
+        if (!Array.isArray(history)) history = []
+      } catch { history = [] }
+      const byDay = new Map<string, Snapshot>()
+      for (const snapshot of history) {
+        const previousDate = new Date(snapshot.exportDate)
+        if (Number.isNaN(previousDate.getTime())) continue
+        const day = snapshot.exportDay || localDayKey(previousDate)
+        byDay.set(day, { ...snapshot, exportDay: day })
+      }
+      history = [...byDay.values()].sort((left, right) => (left.exportDay || '').localeCompare(right.exportDay || ''))
+      const previousSnapshot = [...history].reverse().find((snapshot) => (snapshot.exportDay || '') < exportDay)
+      const current: Snapshot = {
+        exportDate: exportedAt.toISOString(), exportDay, videos: data.account.mediaCount, views: average('views'), averageLikes: average('likes'),
+        followers: data.account.followers, followerGrowth: previousSnapshot?.followers == null ? null : data.account.followers - previousSnapshot.followers, tags: tagText,
+      }
+      const sameDayIndex = history.findIndex((snapshot) => snapshot.exportDay === exportDay)
+      if (sameDayIndex >= 0) history[sameDayIndex] = current
+      else history.push(current)
+      sheet.columns = [
+        { header: 'Export Date', key: 'exportDate', width: 16 }, { header: 'Videos', key: 'videos', width: 14 },
+        { header: 'Average Views', key: 'views', width: 18 }, { header: 'Average Likes', key: 'averageLikes', width: 18 },
+        { header: 'Followers Growth', key: 'followerGrowth', width: 20 }, { header: 'Tag', key: 'tags', width: 56 },
+      ]
+      history.forEach((snapshot) => {
+        const row = sheet.addRow({ ...snapshot, exportDate: new Date(snapshot.exportDate), followerGrowth: snapshot.followerGrowth ?? '' })
+        row.eachCell((cell) => { cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true } })
+        row.height = Math.min(409, Math.max(24, ((snapshot.tags.match(/\n/g)?.length ?? 0) + 1) * 18))
+      })
+      sheet.getColumn('exportDate').numFmt = 'mmm d, yyyy'
+      sheet.getRow(1).eachCell((cell) => { cell.font = { bold: true, color: { argb: 'FFFFFFFF' } }; cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF252B2A' } }; cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true } })
+      sheet.getRow(1).height = 28
+      const bytes = await workbook.xlsx.writeBuffer()
+      localStorage.setItem(historyKey, JSON.stringify(history))
+      const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = `${data.account.username.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-instagram.xlsx`
+      link.click()
+      URL.revokeObjectURL(link.href)
+    } catch { setError('The Instagram Excel file could not be created. Please try again.') }
+    finally { setExporting(false) }
+  }
+
+  const average = (key: 'views' | 'likes') => {
+    const available = data?.media.filter((media) => media[key] !== null) ?? []
+    return available.length ? number.format(Math.round(available.reduce((sum, media) => sum + (media[key] ?? 0), 0) / available.length)) : 'N/A'
+  }
+
+  if (!loading) return <main className="app-shell instagram-shell"><header className="topbar"><a className="brand" href="#"><span className="instagram-brand-mark"><Instagram size={18} /></span><span>Instagram<span className="brand-dot">.</span></span></a><button className="home-button" onClick={onHome}><Home size={14} /> Platforms</button><span className="topbar-label">INSTAGRAM CONNECTION</span><div className="topbar-right">{connected && <button className="channel-reset-button" onClick={() => void disconnect()}>Disconnect Instagram</button>}</div></header><section className="page-content"><div className="page-heading"><div><div className="eyebrow">YOUR INSTAGRAM <span> / </span> CONNECTION</div><h1>Instagram account<span className="title-period">.</span></h1><p className="subtitle">Connect a Business account to MyYoutubeRecord.</p></div></div>
+    {connected ? <section className="instagram-connect-card"><div className="instagram-connect-icon"><Instagram size={28} /></div><h2>Instagram connected</h2><p>{connectionAccount?.name || 'Instagram Business account'}{connectionAccount?.username ? ` · @${connectionAccount.username}` : ''}</p>{connectionAccount?.pageName && <small>Connected through Facebook Page: {connectionAccount.pageName}</small>}<button className="instagram-login-button" onClick={() => void disconnect()}>Disconnect Instagram</button></section> : <section className="instagram-connect-card"><div className="instagram-connect-icon"><Instagram size={28} /></div><h2>Connect Instagram</h2><p>Sign in with Facebook Login for Business and select the Instagram Business account to connect.</p>{!configured && <div className="setup-error" role="status">Meta login settings are incomplete. Check the four INSTAGRAM_* settings in the app .env file, then restart.</div>}{error && <div className="setup-error" role="alert">{error}</div>}<button className="instagram-login-button" onClick={() => void connect()} disabled={!configured || connecting}>{connecting ? 'Waiting for Meta…' : 'Continue with Meta'}</button>{configured && <small>Meta will open in your browser for account authorization.</small>}</section>}
+    <footer className="footer"><span>MADE FOR CREATORS</span><span>INSTAGRAM BUSINESS CONNECTION</span></footer></section></main>
+
+  return <main className="app-shell instagram-shell"><header className="topbar"><a className="brand" href="#"><span className="instagram-brand-mark"><Instagram size={18} /></span><span>Instagram<span className="brand-dot">.</span></span></a><button className="home-button" onClick={onHome}><Home size={14} /> Platforms</button><span className="topbar-label">INSTAGRAM ANALYTICS</span><div className="topbar-right">{connected && <button className="channel-reset-button" onClick={() => void disconnect()}>Disconnect Instagram</button>}</div></header><section className="page-content"><div className="page-heading"><div><div className="eyebrow">YOUR INSTAGRAM <span> / </span> OVERVIEW</div><h1>Instagram analytics<span className="title-period">.</span></h1><p className="subtitle">Profile, posts, followers and insights.</p></div>{connected && data && <div className="heading-actions"><button className="button button-secondary" onClick={() => void exportExcel()} disabled={exporting}><Download size={16} />{exporting ? 'Preparing…' : 'Export Excel'}</button><button className={`button button-dark ${refreshing ? 'is-refreshing' : ''}`} onClick={() => void loadData(true)} disabled={refreshing}><RefreshCw size={15} className={refreshing ? 'spin' : ''} />{refreshing ? 'Refreshing' : 'Refresh data'}</button></div>}</div>
+    {loading ? <div className="loading-panel"><span className="loader" /><div><strong>Loading Instagram</strong><p>Connecting to your profile and recent posts…</p></div></div> : !connected ? <section className="instagram-connect-card"><div className="instagram-connect-icon"><Instagram size={28} /></div><h2>Connect Instagram</h2><p>Use an Instagram Business or Creator account to load profile analytics and posts. Personal accounts are not supported by Meta’s official API.</p>{!configured && <div className="setup-error" role="status">Meta App ID and Secret are not configured yet. Add them to the app .env file and restart.</div>}{error && <div className="setup-error" role="alert">{error}</div>}<button className="instagram-login-button" onClick={() => void connect()} disabled={!configured || connecting}>{connecting ? 'Waiting for Instagram…' : 'Continue with Instagram'}</button>{configured && <small>Instagram will open in your browser for permission.</small>}</section> : data ? <>
+      {error && <div className="inline-error">{error}</div>}<section className="channel-card"><div className="channel-avatar instagram-avatar">{data.account.profilePicture ? <img src={data.account.profilePicture} alt="" /> : <Instagram size={20} />}</div><div className="channel-info"><div className="channel-name-row"><h2>{data.account.name}</h2><a href={`https://www.instagram.com/${data.account.username}/`} target="_blank" rel="noreferrer" aria-label="Open Instagram profile"><ExternalLink size={14} /></a></div><div className="channel-meta"><span>@{data.account.username}</span><i /><span>{number.format(data.account.followers)} followers</span><i /><span>{number.format(data.account.following)} following</span></div></div><div className="channel-updated"><span className="updated-label">LAST SYNCED</span><strong>{date(data.refreshedAt)} · {time(data.refreshedAt)}</strong></div></section>
+      <section className="metrics-grid">{[
+        { label: 'Followers', value: number.format(data.account.followers), icon: Users, color: 'lime' },
+        { label: 'Posts', value: number.format(data.account.mediaCount), icon: Instagram, color: 'rose' },
+        { label: 'Average views', value: average('views'), icon: Eye, color: 'violet' },
+        { label: 'Average likes', value: average('likes'), icon: Heart, color: 'amber' },
+      ].map(({ label, value, icon: Icon, color }, index) => <article className="metric-card" key={label} style={{ animationDelay: `${index * 60}ms` }}><div className={`metric-icon ${color}`}><Icon size={17} /></div><div className="metric-copy"><span>{label}</span><strong>{value}</strong></div><span className="metric-index">0{index + 1}</span></article>)}</section>
+      <section className="videos-section"><div className="section-heading"><div><div className="eyebrow">CONTENT LIBRARY</div><h2>Recent posts <span className="count-pill">{number.format(data.media.length)}</span></h2><p>Latest Instagram posts and Reels available through Meta.</p></div></div><div className="table-wrap"><table><thead><tr><th className="title-column">POST</th><th>PUBLISHED</th><th>VIEWS</th><th>LIKES</th><th>COMMENTS</th><th>TYPE</th></tr></thead><tbody>{data.media.map((media) => <tr key={media.id}><td className="video-cell"><a className="video-thumb" href={media.permalink} target="_blank" rel="noreferrer">{media.thumbnail ? <img src={media.thumbnail} alt="" loading="lazy" /> : <span><Instagram size={15} /></span>}</a><a className="video-title" href={media.permalink} target="_blank" rel="noreferrer" title={media.caption}>{media.caption || 'Instagram post'}</a></td><td className="date-cell">{date(media.publishedAt)}</td><td className="number-cell">{media.views == null ? <span className="na">N/A</span> : number.format(media.views)}</td><td className="number-cell">{media.likes == null ? <span className="na">N/A</span> : number.format(media.likes)}</td><td className="number-cell">{media.comments == null ? <span className="na">N/A</span> : number.format(media.comments)}</td><td>{media.mediaType}</td></tr>)}</tbody></table>{data.media.length === 0 && <div className="empty-state"><Instagram size={20} /><strong>No posts returned</strong><span>Meta did not return recent media for this profile.</span></div>}</div><div className="table-footer"><span>Showing latest <strong>{number.format(data.media.length)}</strong> posts</span><span className="data-note">Instagram API · refreshed {time(data.refreshedAt)}</span></div></section>
+    </> : <div className="error-panel"><span className="error-icon">!</span><div><strong>Instagram could not load</strong><p>{error || 'Check your connection and try again.'}</p><button onClick={() => void loadData()}>Try again <span>→</span></button></div></div>}<footer className="footer"><span>MADE FOR CREATORS</span><span>INSTAGRAM API <i /> LIVE SYNC</span></footer></section></main>
+}
+
+function Dashboard({ onReset, onLogout, onHome, requiresPasswordForReset, hasTagPermission }: { onReset: () => void; onLogout: () => void; onHome: () => void; requiresPasswordForReset: boolean; hasTagPermission: boolean }) {
   const [data, setData] = useState<DashboardData | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -336,7 +502,7 @@ function Dashboard({ onReset, onLogout, requiresPasswordForReset, hasTagPermissi
   ]
 
   return <main className="app-shell">
-    <header className="topbar"><a className="brand" href="#"><span className="brand-mark"><Youtube size={20} fill="currentColor" /></span><span>studio<span className="brand-dot">.</span></span></a><span className="topbar-label">CHANNEL OVERVIEW</span><div className="topbar-right"><span className="live-dot" /> LIVE DATA <div className="subscriber-menu-anchor"><button className="channel-reset-button subscriber-menu-button" onClick={() => void openRecentSubscribers()}><Users size={13} /> Recent subscribers</button>{subscribersOpen && <div className="subscriber-dropdown"><div className="subscriber-dropdown-heading"><strong>Recent subscribers</strong><span>Latest first</span></div><p className="subscriber-dropdown-note">YouTube may limit which recent subscribers are available.</p>{subscribersLoading ? <div className="subscriber-dropdown-state">Loading subscribers…</div> : subscribersError ? <div className="subscriber-dropdown-error">{subscribersError}</div> : subscribers.length === 0 ? <div className="subscriber-dropdown-state">No recent subscriber profiles were returned.</div> : <div className="subscriber-list">{subscribers.map((subscriber) => <a className="subscriber-list-item" key={subscriber.channelId} href={`https://www.youtube.com/channel/${subscriber.channelId}`} target="_blank" rel="noreferrer"><span className="subscriber-avatar">{subscriber.thumbnail ? <img src={subscriber.thumbnail} alt="" /> : subscriber.title.slice(0, 1)}</span><span className="subscriber-name">{subscriber.title}</span><time>{subscriber.subscribedAt ? date(subscriber.subscribedAt) : 'Date unavailable'}</time></a>)}</div>}</div>}</div><button className="channel-reset-button" onClick={() => { setResetError(''); setResetPassword(''); setResetConfirmation(''); setResetGoogleVerified(false); setShowResetDialog(true) }}>Change channel</button><button className="logout-button" onClick={() => void logout()} disabled={loggingOut}>{loggingOut ? 'Logging out…' : 'Logout'}</button></div></header>
+    <header className="topbar"><a className="brand" href="#"><span className="brand-mark"><Youtube size={20} fill="currentColor" /></span><span>studio<span className="brand-dot">.</span></span></a><button className="home-button" onClick={onHome}><Home size={14} /> Platforms</button><span className="topbar-label">CHANNEL OVERVIEW</span><div className="topbar-right"><span className="live-dot" /> LIVE DATA <div className="subscriber-menu-anchor"><button className="channel-reset-button subscriber-menu-button" onClick={() => void openRecentSubscribers()}><Users size={13} /> Recent subscribers</button>{subscribersOpen && <div className="subscriber-dropdown"><div className="subscriber-dropdown-heading"><strong>Recent subscribers</strong><span>Latest first</span></div><p className="subscriber-dropdown-note">YouTube may limit which recent subscribers are available.</p>{subscribersLoading ? <div className="subscriber-dropdown-state">Loading subscribers…</div> : subscribersError ? <div className="subscriber-dropdown-error">{subscribersError}</div> : subscribers.length === 0 ? <div className="subscriber-dropdown-state">No recent subscriber profiles were returned.</div> : <div className="subscriber-list">{subscribers.map((subscriber) => <a className="subscriber-list-item" key={subscriber.channelId} href={`https://www.youtube.com/channel/${subscriber.channelId}`} target="_blank" rel="noreferrer"><span className="subscriber-avatar">{subscriber.thumbnail ? <img src={subscriber.thumbnail} alt="" /> : subscriber.title.slice(0, 1)}</span><span className="subscriber-name">{subscriber.title}</span><time>{subscriber.subscribedAt ? date(subscriber.subscribedAt) : 'Date unavailable'}</time></a>)}</div>}</div>}</div><button className="channel-reset-button" onClick={() => { setResetError(''); setResetPassword(''); setResetConfirmation(''); setResetGoogleVerified(false); setShowResetDialog(true) }}>Change channel</button><button className="logout-button" onClick={() => void logout()} disabled={loggingOut}>{loggingOut ? 'Logging out…' : 'Logout'}</button></div></header>
     {logoutError && <div className="inline-error">{logoutError}</div>}
     <section className="page-content">
       <div className="page-heading"><div><div className="eyebrow">YOUR CHANNEL <span> / </span> OVERVIEW</div><h1>Analytics at a glance<span className="title-period">.</span></h1><p className="subtitle">Everything happening on your channel, all in one place.</p></div><div className="heading-actions"><button className="button button-secondary" onClick={() => { setTagError(''); setTagMessage(''); setShowTagManager(true) }} disabled={!data || loading}><TagsIcon size={15} />Manage YouTube tags</button><button className="button button-secondary" onClick={() => void exportExcel()} disabled={!data || exporting || loading}><Download size={16} strokeWidth={2} />{exporting ? 'Preparing…' : 'Export Excel'}</button><button className={`button button-dark ${refreshing ? 'is-refreshing' : ''}`} onClick={() => void load(true)} disabled={refreshing || loading}><RefreshCw size={15} className={refreshing ? 'spin' : ''} />{refreshing ? 'Refreshing' : 'Refresh data'}</button></div></div>
