@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Download, ExternalLink, Eye, Facebook, Heart, Home, Instagram, MessageCircle, Play, RefreshCw, Search, Tags as TagsIcon, Users, Video as VideoIcon, Youtube } from 'lucide-react'
+import { Download, ExternalLink, Eye, Facebook, Heart, Home, Instagram, MessageCircle, Play, RefreshCw, Search, Tags as TagsIcon, Users, Video as VideoIcon, Youtube, Radio } from 'lucide-react'
 import FirstLaunchSetup from './FirstLaunchSetup'
+import Broadcasting from './Broadcasting'
 import type { DashboardData, Video } from './types'
 
 const number = new Intl.NumberFormat('en-US')
@@ -15,7 +16,7 @@ type InstagramMedia = { id: string; caption: string; mediaType: string; thumbnai
 type InstagramData = { account: { id: string; username: string; name: string; profilePicture: string | null; followers: number; following: number; mediaCount: number; biography: string }; media: InstagramMedia[]; refreshedAt: string }
 
 export default function App() {
-  const [platform, setPlatform] = useState<'home' | 'youtube' | 'instagram'>('home')
+  const [platform, setPlatform] = useState<'home' | 'youtube' | 'instagram' | 'broadcasting'>('home')
   const [setup, setSetup] = useState<SetupStatus | null>(null)
   const [setupError, setSetupError] = useState('')
 
@@ -33,14 +34,15 @@ export default function App() {
   useEffect(() => { void loadSetup() }, [loadSetup])
 
   if (platform === 'home') return <PlatformHome onSelect={setPlatform} />
+  if (platform === 'broadcasting') return <Broadcasting onHome={() => setPlatform('home')} />
   if (platform === 'instagram') return <InstagramWorkspace onHome={() => setPlatform('home')} />
   if (!setup) return <main className="first-setup-page"><div className="first-setup-brand"><span className="brand-mark"><Youtube size={17} fill="currentColor" /></span><span>MyYoutubeRecord</span><button className="home-link" onClick={() => setPlatform('home')}><Home size={14} /> Platforms</button></div><section className="first-setup-card setup-status-card"><div className="setup-eyebrow">MY YOUTUBE RECORD</div><h1>{setupError ? 'Can’t connect yet' : 'Starting your workspace'}</h1><p className="setup-intro">{setupError || 'Checking your one-time setup status…'}</p>{setupError && <button className="setup-save-button" onClick={() => void loadSetup()}>Try again</button>}</section></main>
   if (!setup.configured) return <FirstLaunchSetup mode={setup.loggedOut ? 'login' : 'setup'} initialNotice={setup.issue} onBack={() => setPlatform('home')} onComplete={(channelName, verifiedEmail) => setSetup((previous) => ({ ...previous, configured: true, loggedOut: false, channelName, verifiedEmail }))} />
   return <Dashboard requiresPasswordForReset={setup.requiresPasswordForReset !== false} hasTagPermission={Boolean(setup.canEditTags)} onHome={() => setPlatform('home')} onLogout={() => setSetup((previous) => previous ? { ...previous, configured: false, loggedOut: true, canEditTags: false } : previous)} onReset={() => setSetup({ configured: false })} />
 }
 
-function PlatformHome({ onSelect }: { onSelect: (platform: 'home' | 'youtube' | 'instagram') => void }) {
-  return <main className="platform-home"><header className="platform-home-header"><a className="brand" href="#"><span className="brand-mark"><Youtube size={20} fill="currentColor" /></span><span>MyYoutubeRecord<span className="brand-dot">.</span></span></a><span>CREATOR ANALYTICS</span></header><section className="platform-home-content"><div className="eyebrow">YOUR SOCIAL WORKSPACE</div><h1>Choose a platform<span className="title-period">.</span></h1><p>Connect a channel to view its profile and analytics.</p><div className="platform-grid"><button className="platform-card youtube-platform" onClick={() => onSelect('youtube')}><span className="platform-icon"><Youtube size={26} fill="currentColor" /></span><strong>YouTube</strong><span>Channel analytics and video tags</span><span className="platform-open">Open dashboard <span>→</span></span></button><button className="platform-card instagram-platform" onClick={() => onSelect('instagram')}><span className="platform-icon"><Instagram size={26} /></span><strong>Instagram</strong><span>Profile, posts, followers and insights</span><span className="platform-open">Open dashboard <span>→</span></span></button><div className="platform-card facebook-platform disabled-platform"><span className="platform-icon"><Facebook size={26} fill="currentColor" /></span><strong>Facebook</strong><span>Coming later</span><span className="platform-open">Not available yet</span></div></div></section><footer className="footer"><span>MADE FOR CREATORS</span><span>YOUTUBE · INSTAGRAM · FACEBOOK</span></footer></main>
+function PlatformHome({ onSelect }: { onSelect: (platform: 'home' | 'youtube' | 'instagram' | 'broadcasting') => void }) {
+  return <main className="platform-home"><header className="platform-home-header"><a className="brand" href="#"><span className="brand-mark"><Youtube size={20} fill="currentColor" /></span><span>MyYoutubeRecord<span className="brand-dot">.</span></span></a><span>CREATOR ANALYTICS</span></header><section className="platform-home-content"><div className="eyebrow">YOUR SOCIAL WORKSPACE</div><h1>Choose a platform<span className="title-period">.</span></h1><p>Connect a channel to view its profile and analytics.</p><div className="platform-grid"><button className="platform-card youtube-platform" onClick={() => onSelect('youtube')}><span className="platform-icon"><Youtube size={26} fill="currentColor" /></span><strong>YouTube</strong><span>Channel analytics and video tags</span><span className="platform-open">Open dashboard <span>→</span></span></button><button className="platform-card instagram-platform" onClick={() => onSelect('instagram')}><span className="platform-icon"><Instagram size={26} /></span><strong>Instagram</strong><span>Profile, posts, followers and insights</span><span className="platform-open">Open dashboard <span>→</span></span></button><button className="platform-card broadcasting-platform" onClick={() => onSelect('broadcasting')}><span className="platform-icon"><Radio size={26} /></span><strong>Broadcasting</strong><span>Send video and image updates by email</span><span className="platform-open">Open broadcasting <span>→</span></span></button><div className="platform-card facebook-platform disabled-platform"><span className="platform-icon"><Facebook size={26} fill="currentColor" /></span><strong>Facebook</strong><span>Coming later</span><span className="platform-open">Not available yet</span></div></div></section><footer className="footer"><span>MADE FOR CREATORS</span><span>YOUTUBE · INSTAGRAM · FACEBOOK</span></footer></main>
 }
 
 function InstagramWorkspace({ onHome }: { onHome: () => void }) {
