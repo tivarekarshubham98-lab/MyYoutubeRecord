@@ -502,20 +502,33 @@ app.get('/', async (req, res, next) => {
   }
 
   try {
-    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+    const exchangeCode = (includeSecret: boolean) => fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         client_id: oauthClientId!,
-        ...(oauthClientSecret ? { client_secret: oauthClientSecret } : {}),
+        ...(includeSecret && oauthClientSecret ? { client_secret: oauthClientSecret } : {}),
         code,
         code_verifier: attempt.verifier,
         grant_type: 'authorization_code',
         redirect_uri: attempt.redirectUri,
       }),
     })
-    const tokenBody = await tokenResponse.json() as { access_token?: string; expires_in?: number; refresh_token?: string; error_description?: string }
-    if (!tokenResponse.ok || !tokenBody.access_token) throw new Error(tokenBody.error_description || 'Google did not return an access token.')
+    let tokenResponse = await exchangeCode(Boolean(oauthClientSecret))
+    let tokenBody = await tokenResponse.json() as { access_token?: string; expires_in?: number; refresh_token?: string; error?: string; error_description?: string }
+    // Desktop OAuth clients do not require a client secret. If a stale or
+    // mismatched optional secret is configured, retry the code exchange using
+    // the public client ID and PKCE credentials only.
+    if (!tokenResponse.ok && tokenBody.error === 'invalid_client' && oauthClientSecret) {
+      tokenResponse = await exchangeCode(false)
+      tokenBody = await tokenResponse.json() as typeof tokenBody
+    }
+    if (!tokenResponse.ok || !tokenBody.access_token) {
+      const message = tokenBody.error === 'invalid_client'
+        ? 'Google rejected the configured OAuth client. Check that GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET (if set) belong to the same Desktop OAuth client in the active app .env file, then restart MyYoutubeRecord.'
+        : tokenBody.error_description || 'Google did not return an access token.'
+      throw new Error(message)
+    }
 
     const identityResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
       headers: { Authorization: `Bearer ${tokenBody.access_token}` },
